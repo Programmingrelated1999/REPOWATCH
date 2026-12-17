@@ -1,0 +1,17 @@
+[project]
+name = "repowatch"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Kaung Htet Myat", email = "Programmingrelated1999@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = ["requests>=2.32.0"]
+
+[project.scripts]
+repowatch = "repowatch:main"
+
+[build-system]
+requires = ["uv_build>=0.13.4,<0.14.0"]
+build-backend = "uv_build"
