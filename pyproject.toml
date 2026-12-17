@@ -7,7 +7,10 @@ authors = [
     { name = "Kaung Htet Myat", email = "Programmingrelated1999@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = ["requests>=2.32.0"]
+dependencies = [
+    "python-dotenv>=1.2.4",
+    "requests>=2.32.0",
+]
 
 [project.scripts]
 repowatch = "repowatch:main"
@@ -15,3 +18,10 @@ repowatch = "repowatch:main"
 [build-system]
 requires = ["uv_build>=0.13.4,<0.14.0"]
 build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.4.0",
+    "matplotlib>=3.11.2",
+    "pandas>=3.1.2",
+]
