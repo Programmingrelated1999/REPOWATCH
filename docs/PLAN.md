@@ -1,151 +1,156 @@
-# Plan: Version 1 – Notebook for Exploring GitHub Data
+# Plan: Version 2 – Collect Repositories into a Database
 
-**Status:** Approved and implemented. The first run with a real token is still to be done by the user.
+**Status:** Approved on 2026-12-18. All six decisions accepted as written.
+
+The previous plan (the exploration notebook) is in git history: commit `fabac4b`.
 
 ## Goal
 
-One Jupyter notebook, `notebooks/inspect_github_data.ipynb`, for playing with GitHub's API data. It fetches one repo, then several repos, so we can see which fields are useful before designing the application.
+A basic backend that fetches repositories from GitHub and stores them in a local database. Running it again updates the stored repos instead of creating duplicates.
 
-**Out of scope:** changes to `src/`, a command-line script, growth scoring, saving data.
+```bash
+uv run repowatch collect                                # default search, up to 100 repos
+uv run repowatch collect --query "topic:llm stars:>=50"  # your own search
+uv run repowatch add astral-sh/uv                       # one repo by name
+```
 
-## Notebook layout
+**Out of scope:** history of counts (snapshots, stars per day), growth scoring, scheduling, a web server or API, more than 100 repos per search.
 
-Each step is its own cell, so it can be edited and re-run separately.
+## Which ID to use
 
-| # | Cell | What it does |
+**Use GitHub's own repository `id` as our primary key.** We do not need to create our own.
+
+| Option | Problem |
+|---|---|
+| `full_name`, e.g. `astral-sh/uv` | Changes when a repo is renamed or moved to another owner. A new repo can later take the old name. |
+| Our own auto-increment ID | Needs a second lookup on every save to find our ID for GitHub's ID, and gives us nothing extra. |
+| **GitHub `id`, e.g. `699532645`** | Assigned by GitHub, returned by both endpoints we use, and stays the same through renames and transfers. |
+
+GitHub's own links already rely on it: the star history response pointed to `/repositories/699532645/stargazers/history`.
+
+Consequences:
+
+- Future tables, such as history from the separate data source, will refer to `repos.id`.
+- `full_name` is indexed for lookups but is **not unique**. If a repo is renamed and another repo takes the old name, both rows stay valid.
+- On each save, `full_name` is updated, so renames are followed automatically.
+
+If we later add a non-GitHub source, we would add our own ID then. That is not planned.
+
+## Database
+
+**SQLite**, through Python's built-in `sqlite3`. It needs no server and no new dependency, which suits a tool run on one machine.
+
+- File: `data/repowatch.db`. It can be changed with the environment variable `REPOWATCH_DB_PATH`.
+- `data/` is added to `.gitignore`.
+- Tables are created on start-up if they do not exist yet.
+
+### Table `repos`: one row per repository
+
+| Column | Type | Notes |
 |---|---|---|
-| 1 | Setup | Imports, loads `GITHUB_TOKEN` from `.env`, sets API constants. Stops with a clear message if the token is missing. |
-| 2 | Helper | `github_get(path, params)`: sends one GET request and returns the JSON. Used by every later cell. |
-| 3 | **One repo: settings** | `OWNER = "astral-sh"`, `REPO = "uv"` – edit and re-run. |
-| 4 | One repo: raw | Shows every field GitHub returns. |
-| 5 | One repo: summary | Shows only the fields related to growth. |
-| 6 | **Several repos: settings** | `QUERY`, `SORT`, `LIMIT` – edit and re-run. |
-| 7 | Several repos: table | Runs the search and shows one row per repo. |
-| 8 | Compare fields | Lists fields present for one repo but missing from search results. |
-| 9 | Playground | Example of sorting and filtering the table, then an empty cell. |
+| `id` | INTEGER PRIMARY KEY | GitHub's repository ID |
+| `full_name` | TEXT NOT NULL | Indexed, not unique |
+| `description` | TEXT | Can be null |
+| `html_url` | TEXT NOT NULL | |
+| `language` | TEXT | Can be null |
+| `topics` | TEXT NOT NULL | JSON list, e.g. `["python", "cli"]` |
+| `is_fork` | INTEGER NOT NULL | 0 or 1 |
+| `is_archived` | INTEGER NOT NULL | 0 or 1 |
+| `stars_count` | INTEGER NOT NULL | Latest value. Taken from GitHub's `stargazers_count` field. |
+| `forks_count` | INTEGER NOT NULL | Latest value |
+| `open_issues_count` | INTEGER NOT NULL | Latest value; includes open pull requests |
+| `subscribers_count` | INTEGER | Latest known value. Search does not return it, so a search keeps the stored value, which can then be older than `last_fetched_at`. Null if the repo was only ever found by search. |
+| `created_at` | TEXT NOT NULL | On GitHub; ISO 8601, UTC |
+| `pushed_at` | TEXT | On GitHub; can be null |
+| `first_registered_at` | TEXT NOT NULL | When RepoWatch first stored the repo. Never changed after that. |
+| `last_fetched_at` | TEXT NOT NULL | When RepoWatch last updated it |
 
-Short text cells explain each section. Cells 5, 8 and 9 reuse data already fetched, so re-running them does not send another request.
+Each save is an insert-or-update on `id`. Every column except `first_registered_at` is replaced with what GitHub just returned. The exception is `subscribers_count`: when GitHub did not return it, the stored value is kept (review finding REV-002).
 
-## API
+### History: not stored yet
 
-Reference: GitHub REST docs, version `2026-03-10`.
+The `repos` table keeps only the latest counts. Each run overwrites the previous values. Past counts, such as stars per day, will come from a separate data source. We will design history tables after examining that data, in a separate plan.
 
-| Purpose | Endpoint | Limit with token |
-|---|---|---|
-| One repo | `GET /repos/{owner}/{repo}` | 5,000 requests/hour |
-| Several repos | `GET /search/repositories` | 30 requests/minute |
+### Schema changes later
 
-Headers: `Accept: application/vnd.github+json`, `Authorization: Bearer <token>`, `X-GitHub-Api-Version: 2026-03-10`, `User-Agent: repowatch`.
+There is no migration tool. The schema version is stored with SQLite's `user_version` setting, so a later change can detect an older database and update it. That later change will need its own plan.
 
-Default search: repos created in the last 90 days with at least 50 stars, most stars first, 10 results. `LIMIT` can go up to 100, GitHub's maximum for one page.
+## Approach
 
-### Growth-related fields
+```
+main.py ──> github/client.py ──> GitHub API
+   │
+   ├──> models.py   (Repo dataclass, built from GitHub's JSON)
+   └──> db.py       (create tables, save repos)
+```
 
-`full_name`, `description`, `language`, `topics`, `stargazers_count`, `forks_count`, `open_issues_count`, `subscribers_count`, `created_at`, `pushed_at`
+- `GitHubClient` moves the notebook's request and error handling into the package. The notebook itself is not changed.
+- `Repo.from_api()` turns GitHub's JSON into a dataclass. `db.py` only accepts `Repo` objects, never raw JSON.
+- One `collect` or `add` run is saved in a single transaction: if anything fails, nothing from that run is stored.
+- `main()` prints a short result, e.g. `Saved 42 repos (37 new, 5 updated).`
+- `collect` uses the notebook's default search: repos created in the last 90 days with at least 50 stars, most stars first.
 
-Things to check in the notebook, as the docs pages read do not state them:
+### Errors
 
-- Does `watchers_count` just repeat the star count, with `subscribers_count` as the real number of watchers?
-- Is `subscribers_count` missing from search results? Cell 8 answers this.
-
-Both endpoints return **current totals only**. Star growth over time comes from a separate endpoint: see "Addition: star history" below.
-
-## Errors and token safety
-
-- `github_get` sets a 10-second timeout and raises a readable error containing the status code and GitHub's message. For rate limits, it also shows when to try again.
-- It does not retry automatically.
-- The token and request headers are never displayed. Notebooks save their output in the file, so anything displayed could end up in git.
-- The notebook is delivered without saved output.
+All failures print a short message and exit with code 1, without a traceback. GitHub errors behave as in the notebook, including the rate-limit hint. Database errors are wrapped in a `DatabaseError`. The token is never printed.
 
 ## Affected files
 
 | File | Change |
 |---|---|
-| `notebooks/inspect_github_data.ipynb` | New |
-| `pyproject.toml`, `uv.lock` | Add development dependencies |
-| `README.md` | Short note on opening the notebook (currently empty) |
-
-The helper stays inside the notebook for now. It moves to `src/repowatch/github/` when the application needs it.
+| `src/repowatch/config.py` | New: API constants, token, database path |
+| `src/repowatch/errors.py` | New: `RepoWatchError`, `ConfigError`, `GitHubAPIError`, `DatabaseError` |
+| `src/repowatch/github/__init__.py` | New: empty |
+| `src/repowatch/github/client.py` | New: `GitHubClient.fetch_repo()`, `GitHubClient.search_repos()` |
+| `src/repowatch/models.py` | New: `Repo` dataclass |
+| `src/repowatch/db.py` | New: `connect()`, `create_tables()`, `save_repos()` |
+| `src/repowatch/main.py` | **Replace** the old prototype with the `collect` and `add` commands |
+| `src/repowatch/__init__.py` | Remove the "Hello" `main()` |
+| `pyproject.toml`, `uv.lock` | Entry point becomes `repowatch.main:main`; add `pytest` and `ruff` |
+| `.gitignore` | Add `data/` |
+| `tests/` | New, mirroring `src/repowatch/` |
+| `README.md` | How to collect repos and where they are stored |
 
 ## Dependencies
 
-Development only, so the application itself gains nothing:
-
-- `ipykernel`: required to run a notebook in VS Code or another editor.
-- `pandas`: displays repos as a table that can be sorted and filtered.
+- Runtime: none new. `sqlite3` is part of Python.
+- Development: `pytest` and `ruff`, which the project docs say to run.
 
 ## Testing
 
-1. Check that the file is a valid notebook.
-2. Run all cells in order against fake GitHub responses, including a missing token, 404, rate limit, and empty search.
-3. Confirm the file contains no saved output and no token.
-4. The user runs it with the real token, because project settings block Claude from reading `.env`.
+Tests use mocked GitHub responses and a temporary database. They never call GitHub or read `.env`.
 
-No permanent test files are added, since this is an exploration notebook and not application code.
+- **Client:** URL, headers, parameters, timeout, and each error case.
+- **Models:** full repo, search result without `subscribers_count`, null fields.
+- **Database:**
+  - Saving a new repo, then saving it again, gives one `repos` row with the latest values.
+  - `first_registered_at` does not change on update.
+  - A renamed repo updates `full_name` in the same row.
+  - Two repos can share a `full_name`.
+  - A failure partway through stores nothing.
+- **Commands:** `collect` and `add`, a bad repo name, an empty search, exit codes.
 
----
+Checks: `uv run pytest`, `uv run ruff check .`, `uv run ruff format --check .`
 
-# Addition: Star History
+The first run against real GitHub is done by you, because project settings block me from reading `.env`.
 
-**Status:** Approved and implemented. The first run with a real token is still to be done by the user.
+## Decisions for approval
 
-## Goal
+1. Use GitHub's `id` as the primary key, with no ID of our own.
+2. Use SQLite, stored in `data/repowatch.db`.
+3. Store only the latest counts in `repos`, with no history table for now.
+4. Repos come from two commands: `collect` for a search and `add` for one repo by name.
+5. Replace the old prototype in `src/repowatch/main.py`.
+6. Add `pytest` and `ruff` as development dependencies.
 
-Add a section to the notebook that shows how a repo's stars grew over time. It uses `OWNER` and `REPO` from section 3, which are already set to `astral-sh` / `uv`.
+## Implementation notes
 
-## API
+Details settled during implementation that the plan above did not spell out.
 
-`GET /repos/{owner}/{repo}/stargazers/history` returns the number of stars per calendar week, newest first.
-
-- `per_page`: up to 30 weeks. `page`: up to 100.
-- Each week has `week` (start time), `total`, and `days` (seven daily counts, starting on Sunday).
-
-Checked against the live API on 2026-12-17, without a token:
-
-| Check for `astral-sh/uv` | Result |
-|---|---|
-| Requests needed for the full history | 6 |
-| Weeks returned | 168, no duplicates |
-| Sum of weekly counts | 93,378 – the same as `stargazers_count` |
-| Page after the last one | Empty list |
-
-**Not chosen:** `GET /repos/{owner}/{repo}/stargazers`, which lists each person who starred. It would need over 900 requests for `uv`, and GitHub announced in June 2026 that access will be limited to a repo's admins and collaborators.
-
-## New cells
-
-Placed after the one-repo summary, as section 4. Later sections move down by one number.
-
-| Cell | What it does |
-|---|---|
-| Fetch | `fetch_star_history(owner, repo)` requests pages until one has fewer than 30 weeks, then returns a table: `week`, `new_stars`, `total_stars`. Shows the latest 10 weeks. |
-| Charts | Two line charts, one above the other: total stars, and new stars per week. |
-
-Weeks before the first star are removed, because `uv` has several months of zeros before its launch.
-
-## Changes to existing cells
-
-- `github_get`: the return type changes to `Any`, because this endpoint returns a list and not an object. Its behaviour stays the same.
-- Section numbers in headings, including the reference to "Section 5" above the search table.
-
-## Limits to explain in the notebook
-
-- The current week is incomplete, so its count looks low. The weekly chart leaves it out; the table and the total include it.
-- The weekly counts add up to today's total, which suggests that removed stars are not counted. Past totals may therefore be lower than what was shown at the time.
-- GitHub does not guarantee that weeks line up with UTC.
-
-## Affected files
-
-| File | Change |
-|---|---|
-| `notebooks/inspect_github_data.ipynb` | New section and the small changes above |
-| `pyproject.toml`, `uv.lock` | Add `matplotlib` as a development dependency |
-| `README.md` | Mention star history |
-
-`matplotlib` is needed because pandas uses it to draw charts.
-
-## Testing
-
-1. Re-run every cell against fake responses, including several pages, exactly 30 weeks, a repo with no stars, and an error on a later page.
-2. Check the totals, the week order, and that the current week is left out of the weekly chart.
-3. Run the new section against the live API for `astral-sh/uv` without a token, and look at the charts.
-4. Deliver the notebook without saved output.
+- **Exit codes:** runtime failures (GitHub, database, missing token) exit with code 1, as planned. Invalid arguments, such as a missing command or a repo name not in `owner/name` form, exit with code 2. That is `argparse`'s standard code for usage errors.
+- **Repo name check:** `add` accepts only `owner/name` made of letters, digits, `-`, `_` and `.`. This stops a name like `a/b/../c` from changing the request path. The check is `is_valid_repo_name()` in `github/client.py`, used by both the command line and `GitHubClient.fetch_repo()`.
+- **Timestamps:** all stored as ISO 8601 UTC text to the second, e.g. `2026-12-18T09:00:00Z`. One run uses one `last_fetched_at` value for every repo it saves.
+- **Empty search:** prints `No repos matched the search. Nothing was saved.` and exits with code 0, without creating the database.
+- **`.env`:** read by `main()` only, so the rest of the package and the tests read environment variables directly.
+- **Search warnings:** GitHub's `incomplete_results` flag is not reported yet.
+- **Ruff:** import sorting (`I`) is enabled in `pyproject.toml`, which `docs/code-style.md` relies on.
