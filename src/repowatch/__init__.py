@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from repowatch!")
+"""RepoWatch: find GitHub repositories with early growth potential."""

@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-repowatch = "repowatch:main"
+repowatch = "repowatch.main:main"
 
 [build-system]
 requires = ["uv_build>=0.13.4,<0.14.0"]
@@ -24,4 +24,13 @@ dev = [
     "ipykernel>=7.4.0",
     "matplotlib>=3.11.2",
     "pandas>=3.1.2",
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+# Default rules plus import sorting, which docs/code-style.md relies on.
+extend-select = ["I"]
