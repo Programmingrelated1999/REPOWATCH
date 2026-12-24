@@ -1,156 +1,115 @@
-# Plan: Version 2 – Collect Repositories into a Database
+# Plan: Version 3 – Training Data for a Trending Predictor
 
-**Status:** Approved on 2026-12-18. All six decisions accepted as written.
+**Status:** Revision 7. Step 1, the notebook, was approved and built on 2026-12-20. Later steps are outlines and need their own approval.
 
-The previous plan (the exploration notebook) is in git history: commit `fabac4b`.
+The previous plan is in `docs/archieved_documentation/V_002.md`.
+
+**Changed in revision 7:** the data is explored in a notebook before anything else is built. The planned commands `load-archive` and `archive-status` are dropped. Whether a pipeline is needed is decided after step 1.
 
 ## Goal
 
-A basic backend that fetches repositories from GitHub and stores them in a local database. Running it again updates the stored repos instead of creating duplicates.
+Build a dataset that can answer: *given a repo's recent activity, will it appear in the trending list in the coming days?*
 
-```bash
-uv run repowatch collect                                # default search, up to 100 repos
-uv run repowatch collect --query "topic:llm stars:>=50"  # your own search
-uv run repowatch add astral-sh/uv                       # one repo by name
-```
+"Trending" means appearing in a dataset of top trending repos by day, which will be imported later.
 
-**Out of scope:** history of counts (snapshots, stars per day), growth scoring, scheduling, a web server or API, more than 100 repos per search.
+The dataset must include many repos that never trended, or a model has nothing to compare the trending ones with.
 
-## Which ID to use
+## Steps
 
-**Use GitHub's own repository `id` as our primary key.** We do not need to create our own.
-
-| Option | Problem |
-|---|---|
-| `full_name`, e.g. `astral-sh/uv` | Changes when a repo is renamed or moved to another owner. A new repo can later take the old name. |
-| Our own auto-increment ID | Needs a second lookup on every save to find our ID for GitHub's ID, and gives us nothing extra. |
-| **GitHub `id`, e.g. `699532645`** | Assigned by GitHub, returned by both endpoints we use, and stays the same through renames and transfers. |
-
-GitHub's own links already rely on it: the star history response pointed to `/repositories/699532645/stargazers/history`.
-
-Consequences:
-
-- Future tables, such as history from the separate data source, will refer to `repos.id`.
-- `full_name` is indexed for lookups but is **not unique**. If a repo is renamed and another repo takes the old name, both rows stay valid.
-- On each save, `full_name` is updated, so renames are followed automatically.
-
-If we later add a non-GitHub source, we would add our own ID then. That is not planned.
-
-## Database
-
-**SQLite**, through Python's built-in `sqlite3`. It needs no server and no new dependency, which suits a tool run on one machine.
-
-- File: `data/repowatch.db`. It can be changed with the environment variable `REPOWATCH_DB_PATH`.
-- `data/` is added to `.gitignore`.
-- Tables are created on start-up if they do not exist yet.
-
-### Table `repos`: one row per repository
-
-| Column | Type | Notes |
+| Step | What | Status |
 |---|---|---|
-| `id` | INTEGER PRIMARY KEY | GitHub's repository ID |
-| `full_name` | TEXT NOT NULL | Indexed, not unique |
-| `description` | TEXT | Can be null |
-| `html_url` | TEXT NOT NULL | |
-| `language` | TEXT | Can be null |
-| `topics` | TEXT NOT NULL | JSON list, e.g. `["python", "cli"]` |
-| `is_fork` | INTEGER NOT NULL | 0 or 1 |
-| `is_archived` | INTEGER NOT NULL | 0 or 1 |
-| `stars_count` | INTEGER NOT NULL | Latest value. Taken from GitHub's `stargazers_count` field. |
-| `forks_count` | INTEGER NOT NULL | Latest value |
-| `open_issues_count` | INTEGER NOT NULL | Latest value; includes open pull requests |
-| `subscribers_count` | INTEGER | Latest known value. Search does not return it, so a search keeps the stored value, which can then be older than `last_fetched_at`. Null if the repo was only ever found by search. |
-| `created_at` | TEXT NOT NULL | On GitHub; ISO 8601, UTC |
-| `pushed_at` | TEXT | On GitHub; can be null |
-| `first_registered_at` | TEXT NOT NULL | When RepoWatch first stored the repo. Never changed after that. |
-| `last_fetched_at` | TEXT NOT NULL | When RepoWatch last updated it |
+| **1** | Explore the archive in `notebooks/explore_archive.ipynb` | Built. You examine the data and note the findings. |
+| 2 | Match the trending dataset to repo IDs | Needs the file |
+| 3 | Build training examples with adjustable settings | After steps 1 and 2 |
+| 4 | Train a first model | After step 3 |
 
-Each save is an insert-or-update on `id`. Every column except `first_registered_at` is replaced with what GitHub just returned. The exception is `subscribers_count`: when GitHub did not return it, the stored value is kept (review finding REV-002).
+## Step 1: explore the archive
 
-### History: not stored yet
+The notebook reads the 24 Parquet files in `data/archive/` with DuckDB, where they are. Nothing is imported or changed. It covers column types, monthly and daily trends, missing days, value ranges, validity rules, single repos, and the most-starred repos of a period.
 
-The `repos` table keeps only the latest counts. Each run overwrites the previous values. Past counts, such as stars per day, will come from a separate data source. We will design history tables after examining that data, in a separate plan.
+`duckdb` is a development dependency for now, because only the notebook uses it.
 
-### Schema changes later
+### First results
 
-There is no migration tool. The schema version is stored with SQLite's `user_version` setting, so a later change can detect an older database and update it. That later change will need its own plan.
+From running the notebook on all 550,291,691 records:
 
-## Approach
+**The files are well formed.** There are no duplicates, negative numbers or missing days. The only invalid rows are 359 with a blank `id` and name, which can be left out. `id` and `day` are stored as different types in different months, which the notebook converts.
 
-```
-main.py ──> github/client.py ──> GitHub API
-   │
-   ├──> models.py   (Repo dataclass, built from GitHub's JSON)
-   └──> db.py       (create tables, save repos)
-```
+**Record counts hide a large loss of events.** Records stay near 25 to 30 million a month until June 2026, but the stars recorded per day fall much earlier:
 
-- `GitHubClient` moves the notebook's request and error handling into the package. The notebook itself is not changed.
-- `Repo.from_api()` turns GitHub's JSON into a dataclass. `db.py` only accepts `Repo` objects, never raw JSON.
-- One `collect` or `add` run is saved in a single transaction: if anything fails, nothing from that run is stored.
-- `main()` prints a short result, e.g. `Saved 42 repos (37 new, 5 updated).`
-- `collect` uses the notebook's default search: repos created in the last 90 days with at least 50 stars, most stars first.
+| Period | Records per month | Stars per day |
+|---|---|---|
+| January to May 2025 | 27 to 30 million | 176,000 to 230,000 |
+| June to September 2025 | 25 to 26 million | 121,000 to 134,000 |
+| October 2025 to February 2026 | 21 to 26 million | 77,000 to 95,000 |
+| March to April 2026 | 29 to 30 million | 60,000 to 65,000 |
+| May 2026 | 30 million | 32,000 |
+| June 2026 | 29 million | 10,000 |
+| July to August 2026 | 22, then 11 million | 2,000 to 3,000 |
+| September to December 2026 | 1 to 15 million | 4,000 to 30,000 |
 
-### Errors
+Forks, pull requests and comments fall in a similar way, while pushes stay high until August 2026. Pushes therefore keep the record count up.
 
-All failures print a short message and exit with code 1, without a traceback. GitHub errors behave as in the notebook, including the rate-limit hint. Database errors are wrapped in a `DatabaseError`. The token is never printed.
+- 9 to 14 October 2025 have almost no data.
+- The fall is gradual, so there is no single date when the data goes bad.
 
-## Affected files
+### What this means for training
 
-| File | Change |
+The earlier idea of training on January 2025 to March 2026 and testing on April to July 2026 **does not work**, because the test months have lost most of their stars. The months to use are decided after step 1. Two things to consider:
+
+- The same star count means different things in different months. Comparing each repo with that day's total, or ranking repos within a day, is safer than using raw counts.
+- Comparing some repos with GitHub's weekly star history would show how much each month is missing.
+
+## Do we need a pipeline?
+
+Not to import the archive: the files do not change and DuckDB reads them directly.
+
+Step 3 is different. If a model does not work, we will want to rebuild the training examples with other settings. So step 3 should be one command that reads its settings from one place and saves them with each result:
+
+| Setting | Example |
 |---|---|
-| `src/repowatch/config.py` | New: API constants, token, database path |
-| `src/repowatch/errors.py` | New: `RepoWatchError`, `ConfigError`, `GitHubAPIError`, `DatabaseError` |
-| `src/repowatch/github/__init__.py` | New: empty |
-| `src/repowatch/github/client.py` | New: `GitHubClient.fetch_repo()`, `GitHubClient.search_repos()` |
-| `src/repowatch/models.py` | New: `Repo` dataclass |
-| `src/repowatch/db.py` | New: `connect()`, `create_tables()`, `save_repos()` |
-| `src/repowatch/main.py` | **Replace** the old prototype with the `collect` and `add` commands |
-| `src/repowatch/__init__.py` | Remove the "Hello" `main()` |
-| `pyproject.toml`, `uv.lock` | Entry point becomes `repowatch.main:main`; add `pytest` and `ruff` |
-| `.gitignore` | Add `data/` |
-| `tests/` | New, mirroring `src/repowatch/` |
-| `README.md` | How to collect repos and where they are stored |
+| Months for training and testing | To be decided |
+| Days of activity the model sees | 28 |
+| Days ahead to predict | 7 |
+| Number of non-trending repos per group | 1,000 |
+| Days to leave out | 9 to 14 October 2025 |
 
-## Dependencies
+Trying again then means changing a setting and running the command. The archive never has to be imported again.
 
-- Runtime: none new. `sqlite3` is part of Python.
-- Development: `pytest` and `ruff`, which the project docs say to run.
+## Step 2 outline: the trending dataset
 
-## Testing
+The trending data is one row per repo per trending day, kept as a file that DuckDB reads.
 
-Tests use mocked GitHub responses and a temporary database. They never call GitHub or read `.env`.
+The main risk is **matching**. Trending lists usually give a name, such as `astral-sh/uv`, while the archive uses IDs. Names change and can be reused, so we match on the name the archive recorded around the same day. Repos that cannot be matched are counted and reported, not silently dropped.
 
-- **Client:** URL, headers, parameters, timeout, and each error case.
-- **Models:** full repo, search result without `subscribers_count`, null fields.
-- **Database:**
-  - Saving a new repo, then saving it again, gives one `repos` row with the latest values.
-  - `first_registered_at` does not change on update.
-  - A renamed repo updates `full_name` in the same row.
-  - Two repos can share a `full_name`.
-  - A failure partway through stores nothing.
-- **Commands:** `collect` and `add`, a bad repo name, an empty search, exit codes.
+We also check that the dataset covers the months chosen in step 1, and whether it lists all languages together or each one separately.
 
-Checks: `uv run pytest`, `uv run ruff check .`, `uv run ruff format --check .`
+## Step 3 outline: training examples
 
-The first run against real GitHub is done by you, because project settings block me from reading `.env`.
+Each example is one repo at one **cutoff date**, saved to a Parquet file:
 
-## Decisions for approval
+```
+   28 days of activity │ next 7 days
+   model input         │ did it appear in the trending list?
+                    cutoff
+```
 
-1. Use GitHub's `id` as the primary key, with no ID of our own.
-2. Use SQLite, stored in `data/repowatch.db`.
-3. Store only the latest counts in `repos`, with no history table for now.
-4. Repos come from two commands: `collect` for a search and `add` for one repo by name.
-5. Replace the old prototype in `src/repowatch/main.py`.
-6. Add `pytest` and `ruff` as development dependencies.
+The 28 and 7 days are starting suggestions, with one cutoff per week.
 
-## Implementation notes
+- **Trended:** every matched repo that first appears in the trending list during the 7 days. There will be few, so we keep them all.
+- **Did not trend:** a random sample from the rest, split by stars recorded in the 28 days (0, 1 to 4, 5 or more). This includes repos with no stars, and repos with early stars that went nowhere.
+- **Weights:** each example stores how many repos it represents, because trending repos will be far more common in the dataset than in reality.
+- **Already trended:** repos on the list before the cutoff are left out, since the aim is to spot them *before* they trend.
+- **No information from the future:** model input comes only from before the cutoff. The last training answers must also end before the first test cutoff.
+- **The 100 stored repos** are not added. They were picked because they are famous.
 
-Details settled during implementation that the plan above did not spell out.
+A trending repo with no archive rows before its cutoff cannot be predicted from this data. We will report how often that happens, because it limits how good any model can be.
 
-- **Exit codes:** runtime failures (GitHub, database, missing token) exit with code 1, as planned. Invalid arguments, such as a missing command or a repo name not in `owner/name` form, exit with code 2. That is `argparse`'s standard code for usage errors.
-- **Repo name check:** `add` accepts only `owner/name` made of letters, digits, `-`, `_` and `.`. This stops a name like `a/b/../c` from changing the request path. The check is `is_valid_repo_name()` in `github/client.py`, used by both the command line and `GitHubClient.fetch_repo()`.
-- **Timestamps:** all stored as ISO 8601 UTC text to the second, e.g. `2026-12-18T09:00:00Z`. One run uses one `last_fetched_at` value for every repo it saves.
-- **Empty search:** prints `No repos matched the search. Nothing was saved.` and exits with code 0, without creating the database.
-- **`.env`:** read by `main()` only, so the rest of the package and the tests read environment variables directly.
-- **Search warnings:** GitHub's `incomplete_results` flag is not reported yet.
-- **Ruff:** import sorting (`I`) is enabled in `pyproject.toml`, which `docs/code-style.md` relies on.
+## Other notes on the archive data
+
+- One row per repo per day. About 94% of rows have 0 stars.
+- Some IDs have more than one name, because of renames. Always join on `id`.
+- **Missing rows:** a repo has no row on days when nothing was recorded. It may have been quiet, the archive may have missed it, or it may not have existed yet. We keep these days missing and do not store zeros. The number of days a repo was seen can be a model input.
+- [Google's open source team](https://opensource.googleblog.com/2026/09/how-much-should-you-trust-your-oss-data.html) also reports that GH Archive has been losing events since 2025.
+- Recent months are too incomplete for live predictions, which will need another source, such as the GitHub API. That is a separate plan.
+- `202612.csv` is not ignored by git, so `git add .` would commit 84 MB. December is also in `data/archive/`, so the CSV can be deleted.

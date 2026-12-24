@@ -40,3 +40,9 @@ Tests use mocked GitHub responses and a temporary database. They never call GitH
 After the setup above, open the notebook in VS Code, choose the `.venv` Python as the kernel, and run the cells from top to bottom.
 
 Notebooks save their output. Clear it before committing if you looked at private repositories.
+
+## Explore the GitHub archive
+
+`notebooks/explore_archive.ipynb` examines monthly exports of GitHub activity: trends, missing days, invalid rows and individual repos.
+
+Put the Parquet files in `data/archive/`, named by month, e.g. `202501.parquet`. Then open the notebook and run it the same way. It only reads the files. Cells that read every file can take about a minute.
